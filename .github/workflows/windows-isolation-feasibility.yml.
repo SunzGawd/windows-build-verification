@@ -1,0 +1,75 @@
+name: Windows isolation feasibility
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  isolation:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Inspect benign restricted container (no build)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $image = 'mcr.microsoft.com/windows/servercore@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1'
+          $docker = (Get-Command docker.exe -CommandType Application -ErrorAction Stop).Source
+          $endpoint = 'npipe:////./pipe/docker_engine'
+          function Invoke-DockerChecked {
+            param([string[]]$Arguments)
+            & $docker --host $endpoint @Arguments
+            if ($LASTEXITCODE -ne 0) { throw ('Docker command failed: '+$Arguments[0]+' exit='+$LASTEXITCODE) }
+          }
+          Write-Output ('IMAGE_VERSION='+$env:ImageVersion)
+          $dockerHash = (Get-FileHash -LiteralPath $docker -Algorithm SHA256).Hash
+          Write-Output ('DOCKER_CLIENT_SHA256='+$dockerHash)
+          if ($dockerHash -ne '5CFA9955E94110F82E0D2A4787F29409101F3E23DEBFE0E07176E92E4AB3DE71') { throw 'Docker client identity changed; review required' }
+          $mode = Invoke-DockerChecked -Arguments @('info','--format','{{.OSType}}')
+          if ($mode -ne 'windows') { throw 'Windows Docker service required' }
+          # Only acquisition: fixed public Microsoft image. No repository checkout.
+          Invoke-DockerChecked -Arguments @('pull','--platform','windows/amd64',$image)
+          $images = @(Invoke-DockerChecked -Arguments @('image','inspect',$image) | Out-String | ConvertFrom-Json)
+          if ($images.Count -ne 1) { throw 'Unexpected image inventory' }
+          $im = $images[0]
+          if ($im.Os -ne 'windows' -or $im.Architecture -ne 'amd64' -or $image -notin @($im.RepoDigests)) { throw 'Image identity mismatch' }
+          Write-Output ('IMAGE_ID='+$im.Id+' OS_VERSION='+$im.OsVersion)
+          $probe = @'
+          $ErrorActionPreference = 'Stop'
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($id)
+          if ($id.Name -notmatch '(^|\\)ContainerUser$' -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Unexpected build identity' }
+          Write-Output 'NON_ADMIN_CONTAINER_USER_CONFIRMED'
+          $interfaces = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' })
+          Write-Output ('UP_NON_LOOPBACK_INTERFACES='+$interfaces.Count)
+          if ($interfaces.Count -ne 0) { throw 'Non-loopback interface is active' }
+          $file = Join-Path ([IO.Path]::GetTempPath()) ('probe-'+[Guid]::NewGuid().ToString('N')+'.txt')
+          [IO.File]::WriteAllText($file,'benign-local-probe')
+          if ([IO.File]::ReadAllText($file) -ne 'benign-local-probe') { throw 'Local output verification failed' }
+          Remove-Item -LiteralPath $file -ErrorAction Stop
+          Write-Output 'BENIGN_LOCAL_OUTPUT_CONFIRMED'
+          Write-Output 'CHILD_FEASIBILITY_COMPLETE'
+          '@
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+          $name = 'isolation-probe-'+[Guid]::NewGuid().ToString('N')
+          $id = $null
+          try {
+            # Process isolation is NOT a hostile-code security boundary.
+            # This probe uses only the disposable job VM and a benign script.
+            $id = Invoke-DockerChecked -Arguments @('create','--name',$name,'--pull','never','--isolation','process','--network','none','--user','ContainerUser','--entrypoint','powershell.exe',$image,'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded)
+            if ($id -notmatch '^[0-9a-f]{64}$') { throw 'Unexpected container ID' }
+            $items = @(Invoke-DockerChecked -Arguments @('inspect',$id) | Out-String | ConvertFrom-Json)
+            if ($items.Count -ne 1) { throw 'Unexpected container inventory' }
+            $c = $items[0]
+            if ($c.Image -ne $im.Id -or $c.HostConfig.Isolation -ne 'process' -or $c.HostConfig.NetworkMode -ne 'none' -or $c.Config.User -ne 'ContainerUser') { throw 'Container settings mismatch' }
+            if (@($c.Mounts | Where-Object { $null -ne $_ }).Count -ne 0 -or $c.HostConfig.Binds -or $c.HostConfig.PortBindings -or $c.HostConfig.Privileged) { throw 'Unexpected host access configuration' }
+            if (@($c.Config.Env | Where-Object { $_ -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*SECRET=)' }).Count -ne 0) { throw 'Unexpected injected environment key' }
+            Write-Output 'NO_HOST_MOUNTS_OR_PUBLISHED_PORTS_CONFIRMED'
+            Write-Output 'PROCESS_ISOLATION_AND_NONE_NETWORK_CONFIGURED'
+            $out = @(Invoke-DockerChecked -Arguments @('start','--attach',$id))
+            $out | Write-Output
+            $exit = Invoke-DockerChecked -Arguments @('inspect','--format','{{.State.ExitCode}}',$id)
+            if ($exit -ne '0' -or 'CHILD_FEASIBILITY_COMPLETE' -notin $out -or 'NON_ADMIN_CONTAINER_USER_CONFIRMED' -notin $out -or 'UP_NON_LOOPBACK_INTERFACES=0' -notin $out -or 'BENIGN_LOCAL_OUTPUT_CONFIRMED' -notin $out) { throw 'Child probe did not pass' }
+          } finally {
+            # Remove only the uniquely named disposable probe container if created.
+            if ($id -match '^[0-9a-f]{64}$') { Invoke-DockerChecked -Arguments @('rm','-f',$id) }
+          }
+          Write-Output 'ISOLATION_FEASIBILITY_COMPLETE_NOT_BUILD_ACCEPTANCE'
