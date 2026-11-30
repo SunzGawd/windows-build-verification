@@ -19,6 +19,47 @@ jobs:
           AUTHORIZE_DOCKER_START: ${{ inputs.authorize_docker_start }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Windows PowerShell 5.1 required' }
+          Write-Output ('NATIVE_VALIDATOR_PS='+$PSVersionTable.PSVersion.ToString())
+          function Get-FixtureJsonProperty {
+              param([object]$Object,[string]$Name)
+              if ($null -eq $Object -or $Object -isnot [System.Management.Automation.PSCustomObject]) { throw ('TYPE:object:'+ $Name) }
+              $fields = @($Object.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+              if ($fields.Count -ne 1) { throw ('MISSING:'+ $Name) }
+              return $fields[0]
+          }
+          function Assert-FixtureInspectConfiguration {
+              param([object]$Container,[string]$ExpectedImage)
+              $image = (Get-FixtureJsonProperty $Container 'Image').Value
+              if ($image -isnot [string] -or $image -cne $ExpectedImage -or $ExpectedImage -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'REJECT:Image' }
+              $hostConfig = (Get-FixtureJsonProperty $Container 'HostConfig').Value
+              $config = (Get-FixtureJsonProperty $Container 'Config').Value
+              $isolation = (Get-FixtureJsonProperty $hostConfig 'Isolation').Value
+              if ($isolation -isnot [string] -or $isolation -cne 'process') { throw 'REJECT:Isolation' }
+              $network = (Get-FixtureJsonProperty $hostConfig 'NetworkMode').Value
+              if ($network -isnot [string] -or $network -cne 'none') { throw 'REJECT:NetworkMode' }
+              $user = (Get-FixtureJsonProperty $config 'User').Value
+              if ($user -isnot [string] -or $user -cne 'ContainerUser') { throw 'REJECT:User' }
+              $mounts = (Get-FixtureJsonProperty $Container 'Mounts').Value
+              if ($mounts -isnot [array] -or $mounts.Count -ne 0) { throw 'REJECT:Mounts' }
+              $binds = (Get-FixtureJsonProperty $hostConfig 'Binds').Value
+              if ($null -ne $binds -and ($binds -isnot [array] -or $binds.Count -ne 0)) { throw 'REJECT:Binds' }
+              $ports = (Get-FixtureJsonProperty $hostConfig 'PortBindings').Value
+              if ($null -ne $ports) {
+                  if ($ports -isnot [System.Management.Automation.PSCustomObject]) { throw 'REJECT:PortBindings' }
+                  if (@($ports.PSObject.Properties | ForEach-Object { $_.Name }).Count -ne 0) { throw 'REJECT:PortBindings' }
+              }
+              $privileged = (Get-FixtureJsonProperty $hostConfig 'Privileged').Value
+              if ($privileged -isnot [bool] -or $privileged -ne $false) { throw 'REJECT:Privileged' }
+              $envEntries = (Get-FixtureJsonProperty $config 'Env').Value
+              if ($null -ne $envEntries) {
+                  if ($envEntries -isnot [array]) { throw 'REJECT:EnvType' }
+                  foreach ($entry in $envEntries) {
+                      if ($entry -isnot [string] -or $entry -notmatch '^[^=]+=' ) { throw 'REJECT:EnvType' }
+                      if ($entry -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*SECRET=)') { throw 'REJECT:EnvKey' }
+                  }
+              }
+          }
           $image = 'mcr.microsoft.com/windows/servercore@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1'
           $docker = (Get-Command docker.exe -CommandType Application -ErrorAction Stop).Source
           $endpoint = 'npipe:////./pipe/docker_engine'
@@ -112,9 +153,12 @@ jobs:
             $items = @(Invoke-DockerChecked -Arguments @('inspect',$id) | Out-String | ConvertFrom-Json)
             if ($items.Count -ne 1) { throw 'Unexpected container inventory' }
             $c = $items[0]
-            if ($c.Image -ne $im.Id -or $c.HostConfig.Isolation -ne 'process' -or $c.HostConfig.NetworkMode -ne 'none' -or $c.Config.User -ne 'ContainerUser') { throw 'Container settings mismatch' }
-            if (@($c.Mounts | Where-Object { $null -ne $_ }).Count -ne 0 -or $c.HostConfig.Binds -or $c.HostConfig.PortBindings -or $c.HostConfig.Privileged) { throw 'Unexpected host access configuration' }
-            if (@($c.Config.Env | Where-Object { $_ -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*SECRET=)' }).Count -ne 0) { throw 'Unexpected injected environment key' }
+            # Exact native-tested validator. No raw environment values in logs.
+            & {
+              Set-StrictMode -Version 2.0
+              Assert-FixtureInspectConfiguration -Container $c -ExpectedImage $im.Id
+            }
+            Write-Output 'TYPED_CONTAINER_CONFIGURATION_PASS'
             Write-Output 'NO_HOST_MOUNTS_OR_PUBLISHED_PORTS_CONFIRMED'
             Write-Output 'PROCESS_ISOLATION_AND_NONE_NETWORK_CONFIGURED'
             $out = @(Invoke-DockerChecked -Arguments @('start','--attach',$id))
@@ -123,6 +167,9 @@ jobs:
             if ($exit -ne '0' -or 'CHILD_FEASIBILITY_COMPLETE' -notin $out -or 'NON_ADMIN_CONTAINER_USER_CONFIRMED' -notin $out -or 'UP_NON_LOOPBACK_INTERFACES=0' -notin $out -or 'BENIGN_LOCAL_OUTPUT_CONFIRMED' -notin $out) { throw 'Child probe did not pass' }
           } finally {
             # Remove only the uniquely named disposable probe container if created.
-            if ($id -match '^[0-9a-f]{64}$') { Invoke-DockerChecked -Arguments @('rm','-f',$id) }
+            if ($id -match '^[0-9a-f]{64}$') {
+              Invoke-DockerChecked -Arguments @('rm','-f',$id)
+              Write-Output 'DISPOSABLE_CONTAINER_REMOVAL_CONFIRMED'
+            }
           }
           Write-Output 'ISOLATION_FEASIBILITY_COMPLETE_NOT_BUILD_ACCEPTANCE'
