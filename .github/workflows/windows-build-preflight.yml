@@ -1,0 +1,68 @@
+name: Windows build feasibility
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inventory:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Inspect existing public runner tools (no build)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output ('IMAGE_OS=' + $env:ImageOS)
+          Write-Output ('IMAGE_VERSION=' + $env:ImageVersion)
+          Write-Output ('OS=' + $os.Caption + ' BUILD=' + $os.BuildNumber + ' ARCH=' + $os.OSArchitecture)
+          Write-Output ('ADMINISTRATOR=' + $admin)
+          $py = Join-Path $env:RUNNER_TOOL_CACHE 'Python\3.14.10\x64'
+          foreach ($rel in @('python.exe','python314.dll','include\Python.h','libs\python314.lib')) {
+            $p = Join-Path $py $rel
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+              Write-Output ('PYTHON ' + $rel + ' SHA256=' + (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)
+            } else { Write-Output ('PYTHON ' + $rel + ' NOT_FOUND') }
+          }
+          $vs = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path -LiteralPath $vs -PathType Leaf) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $vs
+            Write-Output ('VSWHERE_SIGNATURE=' + $sig.Status)
+            if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match '(^|,\s*)CN=Microsoft Corporation(,|$)') {
+              $roots = @(& $vs -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+              if ($LASTEXITCODE -ne 0) { throw 'vswhere failed' }
+              Write-Output ('VS_INSTANCE_COUNT=' + $roots.Count)
+              foreach ($r in $roots) {
+                $m = Join-Path $r 'VC\Tools\MSVC'
+                if (Test-Path -LiteralPath $m -PathType Container) {
+                  foreach ($t in (Get-ChildItem -LiteralPath $m -Directory)) {
+                    foreach ($n in @('cl.exe','ml64.exe','link.exe')) {
+                      $p = Join-Path $t.FullName ('bin\Hostx64\x64\'+$n)
+                      if (Test-Path -LiteralPath $p -PathType Leaf) {
+                        $s = Get-AuthenticodeSignature -LiteralPath $p
+                        Write-Output ('MSVC '+$t.Name+' '+$n+' SIGNATURE='+$s.Status+' SHA256='+(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)
+                      } else { Write-Output ('MSVC '+$t.Name+' '+$n+' NOT_FOUND') }
+                    }
+                  }
+                }
+              }
+            } else { Write-Output 'VSWHERE_NOT_EXECUTED_UNVERIFIED' }
+          } else { Write-Output 'VSWHERE_NOT_FOUND' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $inc = Join-Path $sdk 'Include'
+          if (Test-Path -LiteralPath $inc -PathType Container) {
+            foreach ($t in (Get-ChildItem -LiteralPath $inc -Directory)) {
+              $v = $t.Name
+              Write-Output ('SDK '+$v+' Windows.h='+(Test-Path -LiteralPath (Join-Path $t.FullName 'um\Windows.h') -PathType Leaf)+' kernel32.lib='+(Test-Path -LiteralPath (Join-Path $sdk ('Lib\'+$v+'\um\x64\kernel32.lib')) -PathType Leaf)+' ucrt.lib='+(Test-Path -LiteralPath (Join-Path $sdk ('Lib\'+$v+'\ucrt\x64\ucrt.lib')) -PathType Leaf))
+            }
+          } else { Write-Output 'SDK_NOT_FOUND' }
+          # Query only the local Docker service. Do not pull, create or run containers.
+          $docker = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -ne $docker) {
+            Write-Output ('DOCKER_CLIENT_SHA256='+(Get-FileHash -LiteralPath $docker.Source -Algorithm SHA256).Hash)
+            try {
+              $mode = & $docker.Source --host 'npipe:////./pipe/docker_engine' info --format '{{.OSType}}' 2>$null
+              if ($LASTEXITCODE -eq 0 -and $mode -in @('windows','linux')) { Write-Output ('LOCAL_DOCKER_OS_TYPE='+$mode) } else { Write-Output 'LOCAL_DOCKER_SERVICE_UNRESOLVED' }
+            } catch { Write-Output 'LOCAL_DOCKER_SERVICE_UNRESOLVED' }
+          } else { Write-Output 'DOCKER_CLIENT_NOT_FOUND' }
+          Write-Output 'PREFLIGHT_COMPLETE_NOT_BUILD_ACCEPTANCE'
