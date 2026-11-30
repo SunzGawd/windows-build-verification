@@ -1,0 +1,118 @@
+name: Native PowerShell verifier fixtures
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  fixtures:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate synthetic configuration fixtures only
+        shell: powershell
+        run: |
+          & {
+              $ErrorActionPreference = 'Stop'
+              Set-StrictMode -Version 2.0
+              if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Windows PowerShell 5.1 required' }
+              Write-Output ('NATIVE_FIXTURE_BEGIN PS='+$PSVersionTable.PSVersion.ToString())
+          function Get-FixtureJsonProperty {
+              param([object]$Object,[string]$Name)
+              if ($null -eq $Object -or $Object -isnot [System.Management.Automation.PSCustomObject]) { throw ('TYPE:object:'+ $Name) }
+              $fields = @($Object.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+              if ($fields.Count -ne 1) { throw ('MISSING:'+ $Name) }
+              return $fields[0]
+          }
+          function Assert-FixtureInspectConfiguration {
+              param([object]$Container,[string]$ExpectedImage)
+              $image = (Get-FixtureJsonProperty $Container 'Image').Value
+              if ($image -isnot [string] -or $image -cne $ExpectedImage -or $ExpectedImage -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'REJECT:Image' }
+              $hostConfig = (Get-FixtureJsonProperty $Container 'HostConfig').Value
+              $config = (Get-FixtureJsonProperty $Container 'Config').Value
+              $isolation = (Get-FixtureJsonProperty $hostConfig 'Isolation').Value
+              if ($isolation -isnot [string] -or $isolation -cne 'process') { throw 'REJECT:Isolation' }
+              $network = (Get-FixtureJsonProperty $hostConfig 'NetworkMode').Value
+              if ($network -isnot [string] -or $network -cne 'none') { throw 'REJECT:NetworkMode' }
+              $user = (Get-FixtureJsonProperty $config 'User').Value
+              if ($user -isnot [string] -or $user -cne 'ContainerUser') { throw 'REJECT:User' }
+              $mounts = (Get-FixtureJsonProperty $Container 'Mounts').Value
+              if ($mounts -isnot [array] -or $mounts.Count -ne 0) { throw 'REJECT:Mounts' }
+              $binds = (Get-FixtureJsonProperty $hostConfig 'Binds').Value
+              if ($null -ne $binds -and ($binds -isnot [array] -or $binds.Count -ne 0)) { throw 'REJECT:Binds' }
+              $ports = (Get-FixtureJsonProperty $hostConfig 'PortBindings').Value
+              if ($null -ne $ports) {
+                  if ($ports -isnot [System.Management.Automation.PSCustomObject]) { throw 'REJECT:PortBindings' }
+                  if (@($ports.PSObject.Properties | ForEach-Object { $_.Name }).Count -ne 0) { throw 'REJECT:PortBindings' }
+              }
+              $privileged = (Get-FixtureJsonProperty $hostConfig 'Privileged').Value
+              if ($privileged -isnot [bool] -or $privileged -ne $false) { throw 'REJECT:Privileged' }
+              $envEntries = (Get-FixtureJsonProperty $config 'Env').Value
+              if ($null -ne $envEntries) {
+                  if ($envEntries -isnot [array]) { throw 'REJECT:EnvType' }
+                  foreach ($entry in $envEntries) {
+                      if ($entry -isnot [string] -or $entry -notmatch '^[^=]+=' ) { throw 'REJECT:EnvType' }
+                      if ($entry -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*SECRET=)') { throw 'REJECT:EnvKey' }
+                  }
+              }
+          }
+              $fixtureJson = @'
+          {"cases":[
+          {"id":"P01_EMPTY_PORT_OBJECT","expected":"PASS","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"P02_NULL_PORTS","expected":"PASS","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":null,\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"P03_EMPTY_BINDS","expected":"PASS","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":[],\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"P04_EMPTY_ENV","expected":"PASS","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[]},\"Mounts\":[]}"},
+          {"id":"P05_NULL_ENV","expected":"PASS","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":null},\"Mounts\":[]}"},
+          {"id":"N01_PORT_PRESENT","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N02_PORT_KEY_EMPTY","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{\"80/tcp\":[]},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N03_PORT_ARRAY","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":[],\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N04_PORT_FALSE","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":false,\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N05_PORT_STRING","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":\"\",\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N06_PORT_NUMBER","expected":"REJECT:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":0,\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N07_PORT_MISSING","expected":"MISSING:PortBindings","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N08_MOUNT","expected":"REJECT:Mounts","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"fixture-only\"}]}"},
+          {"id":"N09_MOUNTS_NULL","expected":"REJECT:Mounts","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":null}"},
+          {"id":"N10_MOUNTS_MISSING","expected":"MISSING:Mounts","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]}}"},
+          {"id":"N11_MOUNTS_OBJECT","expected":"REJECT:Mounts","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":{}}"},
+          {"id":"N12_BINDS_PRESENT","expected":"REJECT:Binds","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":[\"fixture-only\"],\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N13_BINDS_FALSE","expected":"REJECT:Binds","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":false,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N14_BINDS_MISSING","expected":"MISSING:Binds","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N15_PRIV_TRUE","expected":"REJECT:Privileged","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":true},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N16_PRIV_STRING","expected":"REJECT:Privileged","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":\"false\"},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N17_PRIV_NULL","expected":"REJECT:Privileged","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":null},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N18_PRIV_NUMBER","expected":"REJECT:Privileged","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":0},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N19_PRIV_MISSING","expected":"MISSING:Privileged","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{}},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N20_WRONG_IMAGE","expected":"REJECT:Image","json":"{\"Image\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N21_WRONG_ISOLATION","expected":"REJECT:Isolation","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"default\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N22_WRONG_NETWORK","expected":"REJECT:NetworkMode","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"nat\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N23_WRONG_USER","expected":"REJECT:User","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerAdministrator\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N24_ENV_KEY","expected":"REJECT:EnvKey","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"GITHUB_TOKEN=fixture-only\"]},\"Mounts\":[]}"},
+          {"id":"N25_ENV_SECRET","expected":"REJECT:EnvKey","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"EXAMPLE_SECRET=fixture-only\"]},\"Mounts\":[]}"},
+          {"id":"N26_ENV_SCALAR","expected":"REJECT:EnvType","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":\"PATH=fixture-only\"},\"Mounts\":[]}"},
+          {"id":"N27_ENV_BAD_ENTRY","expected":"REJECT:EnvType","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\",\"Env\":[null]},\"Mounts\":[]}"},
+          {"id":"N28_ENV_MISSING","expected":"MISSING:Env","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Config\":{\"User\":\"ContainerUser\"},\"Mounts\":[]}"},
+          {"id":"N29_HOSTCONFIG_MISSING","expected":"MISSING:HostConfig","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N30_HOSTCONFIG_ARRAY","expected":"TYPE:object:Isolation","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":[],\"Config\":{\"User\":\"ContainerUser\",\"Env\":[\"PATH=C:\\\\Windows\"]},\"Mounts\":[]}"},
+          {"id":"N31_CONFIG_MISSING","expected":"MISSING:Config","json":"{\"Image\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"HostConfig\":{\"Isolation\":\"process\",\"NetworkMode\":\"none\",\"Binds\":null,\"PortBindings\":{},\"Privileged\":false},\"Mounts\":[]}"},
+          {"id":"N32_INVALID_JSON","expected":"REJECT:JSON","json":"{\"Image\":"}
+          ]}
+          '@
+              $fixtureDocument = $fixtureJson | ConvertFrom-Json -ErrorAction Stop
+              $fixtures = $fixtureDocument.cases
+              if ($fixtures -isnot [array] -or $fixtures.Count -ne 37) { throw 'Unexpected fixture count' }
+              $expectedImage = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+              $pass = 0
+              foreach ($fixture in $fixtures) {
+                  $actual = 'PASS'
+                  try { $parsed = $fixture.json | ConvertFrom-Json -ErrorAction Stop }
+                  catch { $actual = 'REJECT:JSON' }
+                  if ($actual -eq 'PASS') {
+                      try { Assert-FixtureInspectConfiguration -Container $parsed -ExpectedImage $expectedImage }
+                      catch { $actual = $_.Exception.Message }
+                  }
+                  $ok = $actual -ceq $fixture.expected
+                  if ($ok) { $pass++ }
+                  Write-Output ('CASE='+$fixture.id+' EXPECTED='+$fixture.expected+' ACTUAL='+$actual+' MATCH='+$ok)
+              }
+              Write-Output ('NATIVE_FIXTURE_MATCHES='+$pass+'/'+$fixtures.Count)
+              if ($pass -ne $fixtures.Count) { throw 'NATIVE_FIXTURE_FAILED' }
+              Write-Output 'NATIVE_FIXTURE_COMPLETE_NOT_BUILD_ACCEPTANCE'
+          }
