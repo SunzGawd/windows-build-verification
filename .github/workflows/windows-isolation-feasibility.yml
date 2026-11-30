@@ -1,6 +1,12 @@
 name: Windows isolation feasibility
 on:
   workflow_dispatch:
+    inputs:
+      authorize_docker_start:
+        description: 'Authorize one start of existing Docker service if stopped (disposable runner only)'
+        type: boolean
+        required: true
+        default: false
 permissions: {}
 jobs:
   isolation:
@@ -9,6 +15,8 @@ jobs:
     steps:
       - name: Inspect benign restricted container (no build)
         shell: powershell
+        env:
+          AUTHORIZE_DOCKER_START: ${{ inputs.authorize_docker_start }}
         run: |
           $ErrorActionPreference = 'Stop'
           $image = 'mcr.microsoft.com/windows/servercore@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1'
@@ -23,6 +31,51 @@ jobs:
           $dockerHash = (Get-FileHash -LiteralPath $docker -Algorithm SHA256).Hash
           Write-Output ('DOCKER_CLIENT_SHA256='+$dockerHash)
           if ($dockerHash -ne '5CFA9955E94110F82E0D2A4787F29409101F3E23DEBFE0E07176E92E4AB3DE71') { throw 'Docker client identity changed; review required' }
+          # Readiness correction: no installation or service configuration changes.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'SunzGawd/windows-build-verification' -or $env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Unexpected execution scope' }
+          if ($env:ImageVersion -ne '20261123.321.1') { throw 'Runner image version changed; review required' }
+          $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='docker'"
+          if ($null -eq $svc) { throw 'Existing Docker service not found; no installation permitted' }
+          Write-Output ('DOCKER_SERVICE_STATE='+$svc.State+' START_MODE='+$svc.StartMode)
+          $daemon = Join-Path $env:SystemRoot 'System32\dockerd.exe'
+          $escaped = [regex]::Escape($daemon)
+          $expected = '^(?:"'+$escaped+'"|'+$escaped+')\s+--run-service(?:\s+--service-name(?:=|\s+)"?docker"?)?$'
+          if ($svc.PathName -notmatch $expected -or $svc.StartName -ne 'LocalSystem' -or -not (Test-Path -LiteralPath $daemon -PathType Leaf)) { throw 'Unexpected Docker service registration; review required' }
+          Write-Output ('DOCKER_DAEMON_SHA256='+(Get-FileHash -LiteralPath $daemon -Algorithm SHA256).Hash)
+          Write-Output ('DOCKER_DAEMON_SIGNATURE_STATUS='+(Get-AuthenticodeSignature -LiteralPath $daemon).Status)
+          $configPath = Join-Path $env:ProgramData 'docker\config\daemon.json'
+          if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+            $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+            if (@($config.hosts | Where-Object { $_ -and $_ -notin @('npipe://','npipe:////./pipe/docker_engine') }).Count -ne 0) { throw 'Unexpected Docker listener configuration' }
+            Write-Output ('DOCKER_CONFIG_SHA256='+(Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash)
+          }
+          if ($svc.State -eq 'Stopped') {
+            if ($env:AUTHORIZE_DOCKER_START -cne 'true') { throw 'Explicit service startup authorization required' }
+            if ($svc.StartMode -eq 'Disabled') { throw 'Docker service disabled; no configuration change permitted' }
+            if ((Get-Service -Name docker -ErrorAction Stop).Status -ne 'Stopped') { throw 'Service state changed; stop for review' }
+            Write-Output 'AUTHORIZED_EXISTING_DOCKER_SERVICE_START_REQUEST'
+            Start-Service -Name docker -ErrorAction Stop
+          } elseif ($svc.State -notin @('Running','Start Pending')) { throw 'Unexpected Docker service state; no restart permitted' }
+          $ready = $false
+          for ($attempt = 1; $attempt -le 6; $attempt++) {
+            $previous = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = 'Continue'
+              $reply = @(& $docker --host $endpoint info --format '{{.OSType}}' 2>&1)
+              $rc = $LASTEXITCODE
+            } finally { $ErrorActionPreference = $previous }
+            Write-Output ('DOCKER_READINESS_ATTEMPT='+$attempt+' EXIT='+$rc)
+            if ($rc -eq 0) {
+              if ($reply.Count -ne 1 -or [string]$reply[0] -ne 'windows') { throw 'Unexpected Docker operating mode' }
+              if ((Get-Service -Name docker -ErrorAction Stop).Status -ne 'Running') { throw 'Service not running after Docker response' }
+              $ready = $true
+              break
+            }
+            $reply | ForEach-Object { Write-Output ([string]$_) }
+            if ($attempt -lt 6) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ready) { throw 'Docker readiness finite stop; no container operation executed' }
+          Write-Output 'DOCKER_READINESS_CONFIRMED'
           $mode = Invoke-DockerChecked -Arguments @('info','--format','{{.OSType}}')
           if ($mode -ne 'windows') { throw 'Windows Docker service required' }
           # Only acquisition: fixed public Microsoft image. No repository checkout.
