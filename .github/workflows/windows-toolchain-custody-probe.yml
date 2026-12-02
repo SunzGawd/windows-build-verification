@@ -1,0 +1,121 @@
+name: Windows toolchain custody probe
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  custody:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Inspect registered instance and selected package cache (read only)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $reason = 'INITIALIZATION'
+          try {
+            if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'SHELL' }
+            $reason = 'RUNNER_IDENTITY'
+            if ($env:ImageVersion -notmatch '^[0-9.]+$' -or $env:ImageOS -notmatch '^[A-Za-z0-9-]+$') { throw 'IDENTITY' }
+            Write-Output ('IMAGE_OS=' + $env:ImageOS)
+            Write-Output ('IMAGE_VERSION=' + $env:ImageVersion)
+            $reason = 'VSWHERE_TRUST'
+            $vs = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            if (-not (Test-Path -LiteralPath $vs -PathType Leaf)) { throw 'MISSING' }
+            $sig = Get-AuthenticodeSignature -LiteralPath $vs
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft Corporation(,|$)') { throw 'UNTRUSTED' }
+            $reason = 'INSTANCE_IDENTITY'
+            $raw = @(& $vs -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json)
+            if ($LASTEXITCODE -ne 0) { throw 'VSWHERE_EXIT' }
+            $instances = @(($raw -join "`n") | ConvertFrom-Json)
+            if ($instances.Count -ne 1 -or $instances[0].instanceId -notmatch '^[a-fA-F0-9]{8,64}$' -or $instances[0].installationVersion -notmatch '^[0-9.]+$') { throw 'INSTANCE' }
+            $i = $instances[0]
+            Write-Output ('INSTALLATION_VERSION=' + $i.installationVersion)
+            $reason = 'CACHE_POLICY'
+            $root = Join-Path $env:ProgramData 'Microsoft\VisualStudio\Packages'
+            $keys = @('HKLM:\SOFTWARE\Policies\Microsoft\VisualStudio\Setup','HKLM:\SOFTWARE\Microsoft\VisualStudio\Setup','HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\Setup')
+            foreach ($k in $keys) {
+              if (Test-Path -LiteralPath $k) {
+                $key = Get-Item -LiteralPath $k -ErrorAction Stop
+                if ($key.GetValueNames() -contains 'CachePath') {
+                  $cp = $key.GetValue('CachePath')
+                  if ($cp -isnot [string] -or [Environment]::ExpandEnvironmentVariables($cp).TrimEnd('\') -ne $root.TrimEnd('\')) { throw 'NONDEFAULT_CACHE' }
+                  break
+                }
+              }
+            }
+            foreach ($k in $keys) {
+              if (Test-Path -LiteralPath $k) {
+                $key = Get-Item -LiteralPath $k -ErrorAction Stop
+                if ($key.GetValueNames() -contains 'KeepDownloadedPayloads') {
+                  $kp = $key.GetValue('KeepDownloadedPayloads')
+                  if ($kp -isnot [int] -or $kp -notin @(0,1)) { throw 'INVALID_CACHE_POLICY' }
+                  Write-Output ('KEEP_DOWNLOADED_PAYLOADS=' + $kp)
+                  break
+                }
+              }
+            }
+            $reason = 'CACHE_BOUNDARY'
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'CACHE_ROOT_MISSING' }
+            function Confirm-NormalItem($item) {
+              if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'REPARSE' }
+            }
+            Confirm-NormalItem (Get-Item -LiteralPath $root -Force)
+            $instRoot = Join-Path $root '_Instances'
+            Confirm-NormalItem (Get-Item -LiteralPath $instRoot -Force)
+            $inst = Join-Path $instRoot $i.instanceId
+            Confirm-NormalItem (Get-Item -LiteralPath $inst -Force)
+            $reason = 'METADATA_INSPECTION'
+            $hasCurrentCatalog = $false
+            foreach ($n in @('catalog.json','catalog.previous.json','state.json','channelManifest.json','installChannelManifest.json')) {
+              $f = Join-Path $inst $n
+              if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Output ('METADATA_MISSING=' + $n); continue }
+              $item = Get-Item -LiteralPath $f -Force
+              Confirm-NormalItem $item
+              if ($item.Length -gt 67108864) { throw 'METADATA_LIMIT' }
+              $row = [ordered]@{name=$n;length=$item.Length;sha256=(Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()}
+              Write-Output ('METADATA=' + ($row | ConvertTo-Json -Compress))
+              if ($n -eq 'catalog.json') { $hasCurrentCatalog = $true }
+            }
+            $reason = 'CACHE_INVENTORY'
+            $ids = @('Microsoft.VC.14.52.Tools.HostX64.TargetX64','Microsoft.VC.14.52.Tools.HostX64.TargetX64.base','Microsoft.VC.14.52.Tools.HostX64.TargetX64.Res.base','Microsoft.VC.14.52.Premium.Tools.HostX64.TargetX64','Microsoft.VC.14.52.Premium.Tools.HostX64.TargetX64.base','Microsoft.VC.14.52.Prem.HostX64.TargetX64.Res.base','Microsoft.VC.14.52.CRT.Headers','Microsoft.VC.14.52.CRT.Headers.base','Microsoft.VC.14.52.CRT.x64.Desktop','Microsoft.VC.14.52.CRT.x64.Desktop.base','Microsoft.VC.14.52.Servicing','Microsoft.VC.14.52.Servicing.Compilers','Microsoft.VC.14.52.Servicing.CrtHeaders','Microsoft.VC.14.52.Props.x64','Microsoft.VC.14.52.Props','Microsoft.VisualCpp.Tools.HostX64.TargetX64','Microsoft.VisualCpp.Premium.Tools.HostX64.TargetX64','Win11SDK_10.0.26100')
+            $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object { $ids -contains ($_.Name.Split(',')[0]) } | Select-Object -First 129)
+            if ($dirs.Count -gt 128) { throw 'DIRECTORY_LIMIT' }
+            $seen = 0; $payloadCount = 0; $hashedBytes = [long]0; $complete = $true
+            foreach ($dir in $dirs) {
+              Confirm-NormalItem $dir
+              if ($dir.Name -notmatch '^[A-Za-z0-9_.,=-]{1,230}$') { throw 'CACHE_NAME' }
+              Write-Output ('PACKAGE_DIRECTORY=' + $dir.Name)
+              $queue = New-Object 'System.Collections.Generic.Queue[System.IO.DirectoryInfo]'
+              $queue.Enqueue($dir)
+              while ($queue.Count -gt 0) {
+                $sub = $queue.Dequeue()
+                foreach ($f in (Get-ChildItem -LiteralPath $sub.FullName -Force)) {
+                  $seen++
+                  if ($seen -gt 2048) { throw 'ENTRY_LIMIT' }
+                  Confirm-NormalItem $f
+                  if ($f.PSIsContainer) { $queue.Enqueue($f); continue }
+                  if ($f.Extension -notin @('.vsix','.msi','.cab','.exe','.msm','.zip','.json','.cat','.msp','.msu')) { continue }
+                  $rel = $f.FullName.Substring($dir.FullName.Length+1)
+                  if ($rel -notmatch '^[A-Za-z0-9_ .()+,=\\-]{1,260}$') { throw 'FILE_NAME' }
+                  if ($f.Extension -notin @('.json','.cat')) { $payloadCount++ }
+                  if ($hashedBytes + $f.Length -gt 1073741824) { $complete = $false; continue }
+                  $hashedBytes += $f.Length
+                  $row = [ordered]@{package=$dir.Name;relativePath=$rel;length=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+                  Write-Output ('CACHE_FILE=' + ($row | ConvertTo-Json -Compress))
+                }
+              }
+            }
+            Write-Output ('SELECTED_PACKAGE_DIRS=' + $dirs.Count)
+            Write-Output ('SELECTED_PAYLOAD_FILES=' + $payloadCount)
+            Write-Output ('HASHED_BYTES=' + $hashedBytes)
+            Write-Output ('SELECTED_HASH_SCOPE_COMPLETE=' + $complete)
+            if (-not $hasCurrentCatalog) { Write-Output 'CACHE_ROUTE_STATUS=NO_CURRENT_CATALOG' }
+            elseif ($payloadCount -eq 0) { Write-Output 'CACHE_ROUTE_STATUS=NO_SELECTED_PAYLOAD_CANDIDATES' }
+            elseif (-not $complete) { Write-Output 'CACHE_ROUTE_STATUS=PARTIAL_HASH_SCOPE' }
+            else { Write-Output 'CACHE_ROUTE_STATUS=CANDIDATE_EVIDENCE_LOCATED_NOT_AUTHENTICATED' }
+            Write-Output 'CACHE_PROBE_COMPLETE_NOT_ACCEPTANCE'
+          } catch {
+            Write-Output ('CACHE_PROBE_STOPPED=' + $reason)
+            exit 1
+          }
